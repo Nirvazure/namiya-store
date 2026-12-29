@@ -177,17 +177,7 @@ export function NamiyaExperience({ initialShopId = "grandpa", decorating = false
     useMusicStore.getState().applyShopDefault(shop.id, shop.musicTrackId);
   }, [shop.id, shop.musicTrackId]);
   useEffect(() => {
-    if (!userId || !sessionReady) return;
-    try {
-      const raw = window.sessionStorage.getItem("namiya.login-draft");
-      if (!raw) return;
-      const carried = JSON.parse(raw);
-      if (carried.shopId === shop.id && typeof carried.draft?.body === "string" && typeof carried.draft?.title === "string") {
-        const state = useLetterStore.getState();
-        if (!state.draft.body) { state.updateDraft(carried.draft); state.setSignature(typeof carried.signature === "string" ? carried.signature : ""); }
-        window.sessionStorage.removeItem("namiya.login-draft");
-      }
-    } catch { /* Browser storage is optional. */ }
+    if (userId && sessionReady) useLetterStore.getState().restoreLoginDraft();
   }, [shop.id, userId, sessionReady]);
   useEffect(() => {
     if (shop.kind !== "human") return;

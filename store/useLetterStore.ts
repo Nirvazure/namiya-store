@@ -12,6 +12,7 @@ type LetterStore = {
   shop: Shop; userId: string | null; clientRequestId: string;
   reply?: LetterReply; error?: string;
   setContext: (userId: string | null, shop: Shop) => void;
+  restoreLoginDraft: () => void;
   setSignature: (value: string) => void;
   openIntroLetter: () => void; openLetter: () => void; closeLetter: () => void;
   updateDraft: (draft: Partial<LetterDraft>) => void;
@@ -39,8 +40,40 @@ export const useLetterStore = create<LetterStore>((set, get) => ({
   setContext: (userId, shop) => {
     const state = get();
     if (state.userId === userId && state.shop.id === shop.id) { set({ shop }); return; }
-    persist(state);
+    // Edits are persisted as they happen. Writing here could replace a newer draft from another tab.
     set({ ...readDraft(userId, shop.id), userId, shop, flowState: "idle", mailboxState: "normal", reply: undefined, error: undefined });
+  },
+  restoreLoginDraft: () => {
+    const { userId, shop, draft, signature } = get();
+    if (!userId) return;
+    try {
+      const raw = window.sessionStorage.getItem("namiya.login-draft");
+      if (!raw) return;
+      const carried = JSON.parse(raw);
+      if (carried?.shopId !== shop.id) return;
+      // Consume once on login. A conflict must not transfer to the next account.
+      window.sessionStorage.removeItem("namiya.login-draft");
+      if (draft.body || draft.title || signature) return;
+      const guestKey = draftKey(null, shop.id);
+      const original = window.localStorage.getItem(guestKey);
+      if (!original) return;
+      const guest: DraftRecord = JSON.parse(original);
+      if (typeof guest.draft?.body !== "string" || !guest.draft.body.trim() ||
+          typeof guest.draft.title !== "string" || typeof guest.signature !== "string" ||
+          guest.draft.body !== carried.draft?.body || guest.draft.title !== carried.draft.title ||
+          guest.draft.updatedAt !== carried.draft.updatedAt || guest.signature !== carried.signature) return;
+      const accountKey = draftKey(userId, shop.id);
+      const saved = window.localStorage.getItem(accountKey);
+      if (saved) {
+        const existing: DraftRecord = JSON.parse(saved);
+        if (existing.draft.body || existing.draft.title || existing.signature) return;
+      }
+      const record = { draft: guest.draft, signature: guest.signature, clientRequestId: "" };
+      // A quota error must leave the guest's only copy intact.
+      window.localStorage.setItem(accountKey, JSON.stringify(record));
+      set(record);
+      if (window.localStorage.getItem(guestKey) === original) window.localStorage.removeItem(guestKey);
+    } catch { /* Malformed or unavailable storage: preserve the original draft. */ }
   },
   setSignature: signature => { set({ signature, clientRequestId: "" }); persist(get()); },
   openIntroLetter: () => get().openLetter(),

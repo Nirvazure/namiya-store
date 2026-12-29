@@ -5,12 +5,12 @@ vi.mock("server-only", () => ({}));
 const db = vi.hoisted(() => ({
   thread: { findUnique: vi.fn(), findMany: vi.fn(), create: vi.fn(), update: vi.fn() },
   message: { count: vi.fn(), create: vi.fn() },
-  shop: { findUnique: vi.fn() },
+  shop: { findUnique: vi.fn(), findMany: vi.fn() },
   $transaction: vi.fn(),
   $queryRaw: vi.fn(),
 }));
 vi.mock("@/lib/server/db", () => ({ prisma: db }));
-import { appendMessage, authorizedThread, createThread, markRead, threadDetail } from "@/lib/server/messaging";
+import { appendMessage, authorizedThread, createThread, hasUnread, listThreads, markRead, threadDetail } from "@/lib/server/messaging";
 
 const now = new Date("2026-10-15T12:00:00Z");
 function fixture(): LoadedThread {
@@ -62,11 +62,40 @@ describe("private thread service", () => {
     await expect(createThread("visitor", { shopId: "grandpa", body: "新心事", clientRequestId: "new-request-1" })).rejects.toMatchObject({ status: 429 });
     expect(db.thread.create).not.toHaveBeenCalled();
   });
+  it("only fetches messages past the cursor and keeps pending AI replies invisible", async () => {
+    const thread = fixture();
+    thread.messages[0] = { ...thread.messages[0], seq: 2, role: "system", source: "openai", status: "processing", leaseUntil: new Date(Date.now() + 60_000) };
+    db.thread.findUnique.mockResolvedValue(thread);
+    const delta = await threadDetail(thread.id, thread.visitorId, 1);
+    expect(db.thread.findUnique.mock.calls[0][0].include.messages.where).toEqual({ seq: { gt: 1 } });
+    expect(delta.messages).toEqual([]);
+    expect(delta.thread.generationStatus).toBe("generating");
+    thread.messages[0].status = "completed";
+    expect((await threadDetail(thread.id, thread.visitorId, 1)).messages[0].seq).toBe(2);
+    await expect(threadDetail(thread.id, "third", 1)).rejects.toMatchObject({ status: 404 });
+    await expect(threadDetail(thread.id, thread.visitorId, -1)).rejects.toMatchObject({ status: 400 });
+  });
+  it("checks unread separately without loading lists or shop data", async () => {
+    db.$queryRaw.mockResolvedValueOnce([{ unread: true }]).mockResolvedValueOnce([{ unread: false }]);
+    expect(await hasUnread("visitor")).toBe(true);
+    expect(await hasUnread("owner")).toBe(false);
+    expect(db.thread.findMany).not.toHaveBeenCalled();
+    expect(db.shop.findMany).not.toHaveBeenCalled();
+  });
+  it("loads human shop names in a single batch", async () => {
+    const thread = fixture();
+    db.thread.findMany.mockResolvedValue([thread, { ...thread, id: "t2", shopId: "shop-a" }, { ...thread, id: "t3", shopId: "shop-b" }]);
+    db.shop.findMany.mockResolvedValue([{ id: "shop-a", published: { name: "店 A" } }]);
+    const list = await listThreads(thread.visitorId, null);
+    expect(list.threads.slice(1).map(item => item.shopName)).toEqual(["店 A", "小店"]);
+    expect(db.shop.findMany).toHaveBeenCalledTimes(1);
+  });
   it("never marks a concurrently arriving future message read", async () => {
     const thread = fixture();
-    thread.messages.push({ ...thread.messages[0], id: "newer-unseen-message", role: "system", source: "openai", seq: 2, clientRequestId: null, createdAt: new Date(now.getTime() + 5000) });
+    thread.visitorReadAt = null;
     db.thread.findUnique.mockResolvedValue(thread);
     await markRead(thread.id, thread.visitorId, "message-1");
+    expect(db.thread.findUnique.mock.calls[0][0].include.messages.where).toEqual({ id: "message-1", status: "completed" });
     expect(db.thread.update).toHaveBeenCalledWith({ where: { id: thread.id }, data: { visitorReadAt: now } });
   });
   it("does not regress the read marker when an older tab finishes late", async () => {
@@ -74,7 +103,10 @@ describe("private thread service", () => {
     thread.visitorReadAt = new Date(now.getTime() + 10_000);
     db.thread.findUnique.mockResolvedValue(thread);
     await markRead(thread.id, thread.visitorId, "message-1");
-    expect(db.thread.update).toHaveBeenCalledWith({ where: { id: thread.id }, data: { visitorReadAt: thread.visitorReadAt } });
+    thread.visitorReadAt = now;
+    await markRead(thread.id, thread.visitorId, "message-1");
+    expect(db.thread.update).not.toHaveBeenCalled();
+    thread.messages = [];
     await expect(markRead(thread.id, thread.visitorId, "not-in-this-thread")).rejects.toMatchObject({ status: 400 });
   });
   it("rejects demo shop delivery and does not ask AI to reply to a human shop", async () => {

@@ -25,6 +25,7 @@ async function fixture(width, persisted = {}) {
     if (url.pathname === "/api/me") return json({ user: state.signedIn ? { id: "owner", displayName: "小林" } : null, configured: true, myShopId: state.signedIn ? state.shop.id : null });
     if (url.pathname === "/api/shops" || url.pathname === "/api/shops/favorites") return json({ shops: [], nextCursor: null });
     if (url.pathname === "/api/threads") return json({ threads: [] });
+    if (url.pathname === "/api/threads/unread") return json({ unread: false });
     if (url.pathname === "/api/weather") return json({ error: "offline" }, 502);
     if (url.pathname === `/api/shops/${state.shop.id}`) return json({ shop: { ...state.shop, isOwner: state.signedIn } });
     if (url.pathname === "/api/shops/mine/decoration") {

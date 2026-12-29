@@ -1,7 +1,6 @@
 "use client";
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { CurrentUser, SessionResponse, Shop, ShopPageResponse } from "@/domain/shops";
-import type { ThreadListResponse } from "@/domain/threads";
 import { api, errorMessage } from "@/services/api/client";
 
 export function useShopSession() {
@@ -51,8 +50,8 @@ export function useShopSession() {
     if (!userId) return Promise.resolve();
     const version = epoch.current;
     if (unreadRequest.current?.version === version) return unreadRequest.current.promise;
-    const promise = api<ThreadListResponse>("/api/threads?box=all", { signal: AbortSignal.timeout(10_000) }).then(result => {
-      if (epoch.current === version) setUnread(result.threads.some(thread => thread.unread));
+    const promise = api<{ unread: boolean }>("/api/threads/unread", { signal: AbortSignal.timeout(10_000) }).then(result => {
+      if (epoch.current === version) setUnread(result.unread);
     }).catch(() => { /* Poll failures do not interrupt the scene. */ }).finally(() => {
       if (unreadRequest.current?.promise === promise) unreadRequest.current = null;
     });

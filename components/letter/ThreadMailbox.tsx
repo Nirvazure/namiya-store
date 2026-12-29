@@ -8,6 +8,7 @@ import { Play } from "@phosphor-icons/react/dist/csr/Play";
 import type { ThreadDetail, ThreadListResponse, ThreadMessage, ThreadSummary } from "@/domain/threads";
 import { ShopDialog } from "@/components/shops/ShopDialog";
 import { api, errorMessage } from "@/services/api/client";
+import { createThreadSync } from "@/services/letters/threadSync";
 import { readLocalValue, writeLocalValue } from "@/services/storage/localStorageService";
 import { useMusicStore } from "@/store/useMusicStore";
 import "./mailbox.css";
@@ -22,38 +23,45 @@ export function ThreadMailbox({ userId, initialThreadId, onClose, onRead }: { us
   const [busy, setBusy] = useState(false);
   const activeId = useRef(selected);
   const activeBox = useRef(box);
-  const versions = useRef(new Map<string, number>());
+  const sync = useRef<ReturnType<typeof createThreadSync> | undefined>(undefined);
+  const [retry, setRetry] = useState(0);
   const alive = useRef(true);
   const onReadRef = useRef(onRead);
   useEffect(() => { onReadRef.current = onRead; }, [onRead]);
   useEffect(() => { activeId.current = selected; }, [selected]);
   useEffect(() => { alive.current = true; return () => { alive.current = false; }; }, []);
-  const refresh = useCallback(async () => {
-    try { const result = await api<ThreadListResponse>(`/api/threads?box=${box}`); if (alive.current && activeBox.current === box) setThreads(result.threads); }
-    catch (error) { if (alive.current) setError(errorMessage(error)); }
-    finally { if (alive.current) setLoading(false); }
-  }, [box]);
   useEffect(() => {
+    if (selected) return;
     const controller = new AbortController();
     void api<ThreadListResponse>(`/api/threads?box=${box}`, { signal: controller.signal }).then(result => { if (!controller.signal.aborted && activeBox.current === box) setThreads(result.threads); }).catch(error => { if (!controller.signal.aborted) setError(errorMessage(error)); }).finally(() => { if (!controller.signal.aborted) setLoading(false); });
     return () => controller.abort();
-  }, [box]);
+  }, [box, selected, retry]);
 
   const showDetail = useCallback((value: ThreadDetail) => {
     if (!alive.current || activeId.current !== value.thread.id) return;
-    const version = Date.parse(value.thread.updatedAt);
-    if (version < (versions.current.get(value.thread.id) ?? 0)) return;
-    versions.current.set(value.thread.id, version);
-    setDetail(value);
-    if (!document.hidden) void api(`/api/threads/${value.thread.id}/read`, { method: "POST", body: JSON.stringify({ throughMessageId: value.messages.at(-1)?.id }) }).then(() => { onReadRef.current(); void refresh(); }).catch(() => {});
-  }, [refresh]);
+    sync.current?.accept(value, !document.hidden, setDetail, () => { if (alive.current) onReadRef.current(); });
+  }, []);
 
   useEffect(() => {
     if (!selected) return;
     const controller = new AbortController();
-    void api<ThreadDetail>(`/api/threads/${selected}`, { signal: controller.signal }).then(showDetail).catch(error => { if (!controller.signal.aborted) setError(errorMessage(error)); });
-    return () => controller.abort();
-  }, [selected, showDetail]);
+    const session = createThreadSync(selected);
+    sync.current = session;
+    let loading = false;
+    async function load(initial = false) {
+      if (loading || (!initial && document.hidden)) return;
+      loading = true;
+      try {
+        const value = await session.load(controller.signal);
+        if (!controller.signal.aborted) showDetail(value);
+      } catch (error) {
+        if (initial && !controller.signal.aborted) setError(errorMessage(error));
+      } finally { loading = false; }
+    }
+    void load(true);
+    const timer = window.setInterval(() => void load(), 15_000);
+    return () => { controller.abort(); window.clearInterval(timer); sync.current = undefined; };
+  }, [selected, showDetail, retry]);
 
   const generate = useCallback(async (id: string) => {
     setBusy(true); setError("");
@@ -61,13 +69,6 @@ export function ThreadMailbox({ userId, initialThreadId, onClose, onRead }: { us
     catch (error) { if (alive.current && activeId.current === id) setError(errorMessage(error)); }
     finally { if (alive.current) setBusy(false); }
   }, [showDetail]);
-  useEffect(() => {
-    if (!selected) return;
-    const timer = window.setInterval(() => {
-      if (!document.hidden) void api<ThreadDetail>(`/api/threads/${selected}`).then(showDetail).catch(() => {});
-    }, 15_000);
-    return () => window.clearInterval(timer);
-  }, [selected, showDetail]);
 
   async function send(body: string, clientRequestId: string) {
     if (!selected) return;
@@ -88,9 +89,9 @@ export function ThreadMailbox({ userId, initialThreadId, onClose, onRead }: { us
   }
   const visibleDetail = detail?.thread.id === selected ? detail : undefined;
   return <ShopDialog title={selected ? visibleDetail?.thread.title || "一段往来" : "自己的信箱"} eyebrow="一封一封，慢慢读" onClose={onClose} wide>
-    {error && <p className="mail-error" role="alert">{error}<button type="button" onClick={() => { setError(""); void refresh(); }}>重新连接</button></p>}
+    {error && <p className="mail-error" role="alert">{error}<button type="button" onClick={() => { setError(""); setRetry(value => value + 1); }}>重新连接</button></p>}
     {selected ? <>
-      <div className="mail-toolbar"><button type="button" onClick={() => { setSelected(undefined); setDetail(undefined); setError(""); void refresh(); }}><ArrowLeft size={16} />返回信箱</button><span>{visibleDetail?.thread.shopName} · {visibleDetail?.thread.signature || "匿名来信"}</span></div>
+      <div className="mail-toolbar"><button type="button" onClick={() => { setSelected(undefined); setDetail(undefined); setError(""); setLoading(true); }}><ArrowLeft size={16} />返回信箱</button><span>{visibleDetail?.thread.shopName} · {visibleDetail?.thread.signature || "匿名来信"}</span></div>
       {visibleDetail ? <>
         <div className="mail-messages">{visibleDetail.messages.map(message => <article className={`mail-message mail-message-${message.role}`} key={message.id}><header><strong>{message.role === "visitor" ? visibleDetail.thread.viewerRole === "visitor" ? "我的来信" : visibleDetail.thread.signature || "匿名来信" : message.source === "openai" ? "爷爷的 AI 回信" : "店主回信"}</strong><time dateTime={message.createdAt}>{new Date(message.createdAt).toLocaleString("zh-CN")}</time></header><p>{message.body}</p>{message.source === "openai" && <VoicePlayer key={message.id} message={message} />}</article>)}</div>
         {visibleDetail.thread.generationStatus !== "idle" && <div className="mail-wait" role="status"><p>{busy || visibleDetail.thread.generationStatus === "generating" || visibleDetail.thread.generationStatus === "pending" ? "爷爷正在灯下读信。你可以先收起信箱，去专注一会儿。" : "文字回信暂时没有完成，来信已经保存。"}</p><button type="button" disabled={busy || visibleDetail.thread.blocked || visibleDetail.thread.generationStatus === "generating" || visibleDetail.thread.generationStatus === "pending"} onClick={() => void generate(selected)}>重试回信</button></div>}

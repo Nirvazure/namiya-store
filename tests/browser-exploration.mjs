@@ -32,10 +32,11 @@ try {
       if (url.pathname === `/api/shops/${my.id}`) return json({ shop: { ...my, isOwner: signedIn } });
       if (url.pathname === `/api/shops/${other.id}`) return json({ shop: { ...other, isOwner: false, isFavorite: favorite } });
       if (url.pathname === "/api/threads" && method === "POST") { delivered = true; return json({ thread: { ...thread, unread: false }, messages: [] }); }
-      if (url.pathname === "/api/threads") {
-        if (url.searchParams.get("box") === "all") { unreadRequests++; await new Promise(done => setTimeout(done, 100)); }
-        return json({ threads: delivered ? [thread] : [] });
+      if (url.pathname === "/api/threads/unread") {
+        unreadRequests++; await new Promise(done => setTimeout(done, 100));
+        return json({ unread: delivered });
       }
+      if (url.pathname === "/api/threads") return json({ threads: delivered ? [thread] : [] });
       return route.continue();
     });
     const page = await context.newPage(); activePage = page; page.on("pageerror", error => errors.push(error.message));
@@ -95,7 +96,7 @@ try {
       await page.screenshot({ path: join(process.env.EXPLORATION_SCREENSHOT_DIR, `exploration-${width}.png`) });
     }
     const beforeRefresh = unreadRequests;
-    const refreshed = page.waitForResponse(response => new URL(response.url()).pathname === "/api/threads");
+    const refreshed = page.waitForResponse(response => new URL(response.url()).pathname === "/api/threads/unread");
     await page.evaluate(() => {
       window.dispatchEvent(new Event("focus")); window.dispatchEvent(new Event("focus"));
       document.dispatchEvent(new Event("visibilitychange"));

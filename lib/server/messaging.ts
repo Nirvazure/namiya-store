@@ -47,20 +47,43 @@ export function threadSummary(thread: SummaryThread, userId: string, name: strin
     blocked: thread.blockedByOwner || thread.blockedByVisitor, generationStatus, updatedAt: thread.updatedAt.toISOString() };
 }
 
-export async function threadDetail(id: string, userId: string): Promise<ThreadDetail> {
-  const thread = await authorizedThread(id, userId);
+export async function threadDetail(id: string, userId: string, afterSeq = 0): Promise<ThreadDetail> {
+  if (!Number.isInteger(afterSeq) || afterSeq < 0 || afterSeq > 2_147_483_647) fail(400, "信件序号无效。");
+  // The cursor advances only over visible, acknowledged messages. A pending AI reply
+  // stays beyond it until completion, even if the same sequence is retried.
+  const thread = await prisma.thread.findUnique({
+    where: { id, OR: [{ visitorId: userId }, { shopOwnerId: userId }] },
+    include: { messages: { where: { seq: { gt: afterSeq } }, orderBy: { seq: "asc" },
+      select: { id: true, seq: true, role: true, body: true, source: true, status: true, createdAt: true, leaseUntil: true } } },
+  });
+  if (!thread || !participantRole(thread, userId)) fail(404, "找不到这封通信。");
   return { thread: threadSummary(thread, userId, await shopName(thread.shopId)), messages: thread.messages.filter(message => message.status === "completed").map(message => ({ id: message.id, body: message.body,
-    role: message.role as "visitor" | "owner" | "system", source: message.source as "human" | "openai", createdAt: message.createdAt.toISOString() })) };
+    seq: message.seq, role: message.role as "visitor" | "owner" | "system", source: message.source as "human" | "openai", createdAt: message.createdAt.toISOString() })) };
+}
+
+export async function hasUnread(userId: string): Promise<boolean> {
+  const [result] = await prisma.$queryRaw<{ unread: boolean }[]>`
+    SELECT EXISTS (
+      SELECT 1 FROM "namiya_store"."threads" t
+      JOIN "namiya_store"."messages" m ON m."threadId" = t.id
+      WHERE m.status = 'completed' AND (
+        (t."visitorId" = ${userId}::uuid AND m.role <> 'visitor'
+          AND (t."visitorReadAt" IS NULL OR m."createdAt" > t."visitorReadAt"))
+        OR (t."shopOwnerId" = ${userId}::uuid AND m.role = 'visitor'
+          AND (t."ownerReadAt" IS NULL OR m."createdAt" > t."ownerReadAt"))
+      )
+    ) AS unread`;
+  return result.unread;
 }
 
 export async function listThreads(userId: string, box: string | null) {
   if (box && box !== "all" && box !== "inbox" && box !== "sent") fail(400, "未知信箱。");
   const where = box === "inbox" ? { shopOwnerId: userId } : box === "sent" ? { visitorId: userId } : { OR: [{ visitorId: userId }, { shopOwnerId: userId }] };
-  // Polling for unread counts never loads private letter bodies or audio paths.
   const threads = await prisma.thread.findMany({ where, include: { messages: { orderBy: { seq: "asc" }, select: { role: true, status: true, source: true, createdAt: true, leaseUntil: true } } }, orderBy: { updatedAt: "desc" }, take: 100 });
-  const names = new Map<string, string>();
-  for (const id of new Set(threads.map(thread => thread.shopId))) names.set(id, await shopName(id));
-  return { threads: threads.map(thread => threadSummary(thread, userId, names.get(thread.shopId)!)) };
+  const ids = [...new Set(threads.map(thread => thread.shopId))].filter(id => !getSystemShop(id));
+  const shops = ids.length ? await prisma.shop.findMany({ where: { id: { in: ids } }, select: { id: true, published: true } }) : [];
+  const names = new Map(shops.map(shop => [shop.id, (shop.published as Shop | null)?.name]));
+  return { threads: threads.map(thread => threadSummary(thread, userId, getSystemShop(thread.shopId)?.name ?? names.get(thread.shopId) ?? "小店")) };
 }
 
 async function checkRate(db: Db, userId: string) {
@@ -127,16 +150,18 @@ export async function appendMessage(id: string, userId: string, input: Record<st
 
 export async function markRead(id: string, userId: string, throughMessageId?: string) {
   await serializable(async db => {
-    const thread = await authorizedThread(id, userId, db);
-    const visible = thread.messages.filter(message => message.status === "completed");
-    const through = throughMessageId ? visible.find(message => message.id === throughMessageId) : visible.at(-1);
-    if (throughMessageId && !through) fail(400, "已读标识不属于这段通信。");
+    const thread = await db.thread.findUnique({ where: { id }, include: { messages: {
+      where: { status: "completed", id: throughMessageId }, orderBy: { seq: "desc" }, take: 1, select: { createdAt: true },
+    } } });
+    if (!thread || !participantRole(thread, userId)) fail(404, "找不到这封通信。");
+    const through = thread.messages[0];
+    if (throughMessageId !== undefined && !through) fail(400, "已读标识不属于这段通信。");
     // The browser supplies its rendered last message, so letters arriving after its GET stay unread.
     const nextReadAt = through?.createdAt ?? thread.createdAt;
     const isOwner = participantRole(thread, userId) === "owner";
     const previous = isOwner ? thread.ownerReadAt : thread.visitorReadAt;
-    const readAt = previous && previous > nextReadAt ? previous : nextReadAt;
-    await db.thread.update({ where: { id }, data: isOwner ? { ownerReadAt: readAt } : { visitorReadAt: readAt } });
+    if (previous && previous >= nextReadAt) return;
+    await db.thread.update({ where: { id }, data: isOwner ? { ownerReadAt: nextReadAt } : { visitorReadAt: nextReadAt } });
   });
   return { ok: true };
 }
