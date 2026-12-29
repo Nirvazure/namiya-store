@@ -326,7 +326,7 @@ export function NamiyaExperience({ initialShopId = "grandpa", decorating = false
     <div className={`scene-transition ${transitioning ? "is-busy" : ""}`} ref={transitionLayer} aria-hidden="true" />
     <LetterPanel />
     {flowState === "delivering" && flight && <DeliveryAnimation flight={flight} />}
-    {panel === "mail" && user && <ThreadMailbox key={user.id} userId={user.id} onClose={() => setPanel(undefined)} onRead={() => void session.refreshUnread()} />}
+    {panel === "mail" && user && <ThreadMailbox key={user.id} userId={user.id} onClose={() => setPanel(undefined)} onRead={() => void session.refreshUnread(true)} />}
     {panel === "login" && <ShopDialog title="让心事有处寄达" eyebrow="使用你已有的 YQYHub 账号" onClose={() => setPanel(undefined)}><p className="shop-intro">登录后会为你留一家小店。在别人的灯下寄信，回自己的店里收信。</p>{!session.configured && <p className="mail-error" role="status">账号服务暂时没有连接好，稍后再来试试。草稿已留在这台设备。</p>}<button type="button" className="shop-primary" disabled={!session.configured} onClick={() => prepareLogin()}>使用 GitHub 登录</button></ShopDialog>}
     <MusicDock outside={location === "outside"} hidden={companionHidden} />
     <FocusBookmark outside={location === "outside"} hidden={companionHidden} />

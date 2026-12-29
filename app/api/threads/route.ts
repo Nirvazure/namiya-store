@@ -7,7 +7,11 @@ export const runtime = "nodejs";
 export const maxDuration = 120;
 
 export async function GET(request: Request) {
-  try { const user = await requireUser(); return json(await listThreads(user.id, new URL(request.url).searchParams.get("box"))); }
+  try {
+    const user = await requireUser();
+    const params = new URL(request.url).searchParams;
+    return json(await listThreads(user.id, params.get("box"), params.get("cursor"), params.get("unread")));
+  }
   catch (error) { return routeError(error); }
 }
 export async function POST(request: Request) {

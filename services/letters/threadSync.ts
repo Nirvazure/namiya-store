@@ -1,4 +1,4 @@
-import { mergeThreadDetail, type ThreadDetail } from "@/domain/threads";
+import { mergeThreadDetail, type ThreadDetail, type ThreadSummary } from "@/domain/threads";
 import { api } from "@/services/api/client";
 
 export function createThreadSync(id: string) {
@@ -7,7 +7,7 @@ export function createThreadSync(id: string) {
   let pendingRead = false;
   return {
     load: (signal: AbortSignal) => api<ThreadDetail>(`/api/threads/${id}?afterSeq=${cursor}`, { signal }),
-    accept(value: ThreadDetail, visible: boolean, render: (detail: ThreadDetail) => void, onRead: () => void) {
+    accept(value: ThreadDetail, visible: boolean, render: (detail: ThreadDetail) => void, onRead: (summary: ThreadSummary) => void) {
       if (value.thread.id !== id || (current && current.thread.updatedAt > value.thread.updatedAt)) return;
       const next = mergeThreadDetail(current, value);
       if (next !== current) {
@@ -21,7 +21,10 @@ export function createThreadSync(id: string) {
       // Keep the previous cursor on failure so the next poll retries the receipt.
       void api(`/api/threads/${id}/read`, {
         method: "POST", body: JSON.stringify({ throughMessageId: last.id }), signal: AbortSignal.timeout(15_000),
-      }).then(() => { cursor = last.seq; onRead(); }).catch(() => {}).finally(() => { pendingRead = false; });
+      }).then(() => {
+        cursor = last.seq;
+        onRead({ ...next.thread, unread: false });
+      }).catch(() => {}).finally(() => { pendingRead = false; });
     },
   };
 }

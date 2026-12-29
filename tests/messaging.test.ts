@@ -84,7 +84,7 @@ describe("private thread service", () => {
   });
   it("loads human shop names in a single batch", async () => {
     const thread = fixture();
-    db.thread.findMany.mockResolvedValue([thread, { ...thread, id: "t2", shopId: "shop-a" }, { ...thread, id: "t3", shopId: "shop-b" }]);
+    db.$queryRaw.mockResolvedValue([thread, { ...thread, id: "t2", shopId: "shop-a" }, { ...thread, id: "t3", shopId: "shop-b" }]);
     db.shop.findMany.mockResolvedValue([{ id: "shop-a", published: { name: "店 A" } }]);
     const list = await listThreads(thread.visitorId, null);
     expect(list.threads.slice(1).map(item => item.shopName)).toEqual(["店 A", "小店"]);

@@ -1,5 +1,6 @@
-import type { Prisma } from "@prisma/client";
-import type { ThreadDetail, ThreadSummary } from "@/domain/threads";
+import { Prisma, type Thread } from "@prisma/client";
+import { z } from "zod";
+import type { ThreadDetail, ThreadListResponse, ThreadSummary } from "@/domain/threads";
 import type { Shop } from "@/domain/shops";
 import { getSystemShop } from "@/domain/shops";
 import { prisma } from "@/lib/server/db";
@@ -37,13 +38,20 @@ export function threadSummary(thread: SummaryThread, userId: string, name: strin
   const lastIncoming = thread.messages.filter(message => message.status === "completed" && (role === "owner" ? message.role === "visitor" : message.role !== "visitor")).at(-1);
   const readAt = role === "owner" ? thread.ownerReadAt : thread.visitorReadAt;
   const pending = thread.messages.find(message => message.source === "openai" && message.status !== "completed");
-  const generationStatus = pending
-    ? pending.status === "processing" && pending.leaseUntil && pending.leaseUntil > new Date() ? "generating" : "failed"
+  return projectSummary(thread, userId, name, Boolean(lastIncoming && (!readAt || lastIncoming.createdAt > readAt)),
+    pending?.status === "processing" ? pending.leaseUntil : null);
+}
+
+function projectSummary(thread: Thread, userId: string, name: string, unread: boolean, leaseUntil: Date | null): ThreadSummary {
+  const role = participantRole(thread, userId);
+  if (!role) fail(404, "找不到这封通信。");
+  const generationStatus = leaseUntil || thread.generationStatus === "generating"
+    ? leaseUntil && leaseUntil > new Date() ? "generating" : "failed"
     : thread.generationStatus === "pending" && Date.now() - thread.updatedAt.getTime() > 120_000 ? "failed"
     : thread.generationStatus as ThreadSummary["generationStatus"];
   // Deliberate allowlist: internal participant IDs, storage paths and leases never leave the server.
   return { id: thread.id, shopId: thread.shopId, shopName: name, title: thread.title, signature: thread.signature,
-    viewerRole: role, isAi: thread.shopId === "grandpa", unread: Boolean(lastIncoming && (!readAt || lastIncoming.createdAt > readAt)),
+    viewerRole: role, isAi: thread.shopId === "grandpa", unread,
     blocked: thread.blockedByOwner || thread.blockedByVisitor, generationStatus, updatedAt: thread.updatedAt.toISOString() };
 }
 
@@ -61,29 +69,81 @@ export async function threadDetail(id: string, userId: string, afterSeq = 0): Pr
     seq: message.seq, role: message.role as "visitor" | "owner" | "system", source: message.source as "human" | "openai", createdAt: message.createdAt.toISOString() })) };
 }
 
-export async function hasUnread(userId: string): Promise<boolean> {
-  const [result] = await prisma.$queryRaw<{ unread: boolean }[]>`
-    SELECT EXISTS (
-      SELECT 1 FROM "namiya_store"."threads" t
-      JOIN "namiya_store"."messages" m ON m."threadId" = t.id
-      WHERE m.status = 'completed' AND (
+function unreadPredicate(userId: string) {
+  return Prisma.sql`EXISTS (
+      SELECT 1 FROM "namiya_store"."messages" m
+      WHERE m."threadId" = t.id AND m.status = 'completed' AND (
         (t."visitorId" = ${userId}::uuid AND m.role <> 'visitor'
           AND (t."visitorReadAt" IS NULL OR m."createdAt" > t."visitorReadAt"))
         OR (t."shopOwnerId" = ${userId}::uuid AND m.role = 'visitor'
           AND (t."ownerReadAt" IS NULL OR m."createdAt" > t."ownerReadAt"))
       )
-    ) AS unread`;
+    )`;
+}
+
+export async function hasUnread(userId: string): Promise<boolean> {
+  const [result] = await prisma.$queryRaw<{ unread: boolean }[]>(Prisma.sql`
+    SELECT EXISTS (SELECT 1 FROM "namiya_store"."threads" t
+      WHERE (t."visitorId" = ${userId}::uuid OR t."shopOwnerId" = ${userId}::uuid)
+        AND ${unreadPredicate(userId)}) AS unread`);
   return result.unread;
 }
 
-export async function listThreads(userId: string, box: string | null) {
-  if (box && box !== "all" && box !== "inbox" && box !== "sent") fail(400, "未知信箱。");
-  const where = box === "inbox" ? { shopOwnerId: userId } : box === "sent" ? { visitorId: userId } : { OR: [{ visitorId: userId }, { shopOwnerId: userId }] };
-  const threads = await prisma.thread.findMany({ where, include: { messages: { orderBy: { seq: "asc" }, select: { role: true, status: true, source: true, createdAt: true, leaseUntil: true } } }, orderBy: { updatedAt: "desc" }, take: 100 });
+const pageSize = 25;
+const mailboxCursor = z.object({
+  box: z.enum(["all", "inbox", "sent"]), unread: z.boolean(), cutoff: z.string().datetime(),
+  activity: z.string().datetime(), id: z.string().min(1).max(128),
+});
+
+function parseCursor(value: string, box: string, unread: boolean) {
+  try {
+    if (value.length > 1024 || !/^[A-Za-z0-9_-]+$/.test(value)) throw new Error();
+    const cursor = mailboxCursor.parse(JSON.parse(Buffer.from(value, "base64url").toString("utf8")));
+    if (cursor.box !== box || cursor.unread !== unread || cursor.activity > cursor.cutoff) throw new Error();
+    return cursor;
+  } catch { return fail(400, "信箱位置已失效，请刷新信箱。"); }
+}
+
+type MailboxRow = Thread & { cursorActivity: Date; cursorCutoff: Date; unread: boolean; leaseUntil: Date | null };
+export async function listThreads(userId: string, box: string | null, cursor: string | null = null, filter: string | null = null): Promise<ThreadListResponse> {
+  box ??= "all";
+  if (box !== "all" && box !== "inbox" && box !== "sent") fail(400, "未知信箱。");
+  if (filter !== null && filter !== "1" && filter !== "0") fail(400, "未知未读筛选条件。");
+  const unread = filter === "1";
+  const previous = cursor === null ? null : parseCursor(cursor, box, unread);
+  const scope = box === "inbox" ? Prisma.sql`t."shopOwnerId" = ${userId}::uuid`
+    : box === "sent" ? Prisma.sql`t."visitorId" = ${userId}::uuid`
+    : Prisma.sql`(t."visitorId" = ${userId}::uuid OR t."shopOwnerId" = ${userId}::uuid)`;
+  const after = previous ? Prisma.sql`AND (activity, id) < (${previous.activity}::timestamp, ${previous.id})` : Prisma.empty;
+  // Freeze ordering by the latest delivered letter at the first page's cutoff. A read
+  // receipt or a new reply must not move an unseen thread ahead of our cursor.
+  // Match the DB's timestamp(3) default. Encode both wall-clock values as UTC
+  // for transport so a driver's local time zone cannot shift them between pages.
+  const rows = await prisma.$queryRaw<MailboxRow[]>(Prisma.sql`
+    WITH snapshot AS (SELECT COALESCE(${previous?.cutoff ?? null}::timestamp, LOCALTIMESTAMP(3)) AS cutoff),
+    mailbox AS (
+      SELECT t.*, cutoff, ${unreadPredicate(userId)} AS unread,
+        (SELECT MAX(m."createdAt") FROM "namiya_store"."messages" m
+          WHERE m."threadId" = t.id AND m.status = 'completed' AND m."createdAt" <= cutoff) AS activity,
+        (SELECT m."leaseUntil" FROM "namiya_store"."messages" m
+          WHERE m."threadId" = t.id AND m.source = 'openai' AND m.status = 'processing'
+          ORDER BY m.seq DESC LIMIT 1) AS "leaseUntil"
+      FROM "namiya_store"."threads" t CROSS JOIN snapshot WHERE ${scope}
+    )
+    SELECT *, activity AT TIME ZONE 'UTC' AS "cursorActivity", cutoff AT TIME ZONE 'UTC' AS "cursorCutoff"
+    FROM mailbox WHERE activity IS NOT NULL ${unread ? Prisma.sql`AND unread` : Prisma.empty} ${after}
+    ORDER BY activity DESC, id DESC LIMIT ${pageSize + 1}`);
+  const threads = rows.slice(0, pageSize);
+  const last = threads.at(-1);
   const ids = [...new Set(threads.map(thread => thread.shopId))].filter(id => !getSystemShop(id));
   const shops = ids.length ? await prisma.shop.findMany({ where: { id: { in: ids } }, select: { id: true, published: true } }) : [];
   const names = new Map(shops.map(shop => [shop.id, (shop.published as Shop | null)?.name]));
-  return { threads: threads.map(thread => threadSummary(thread, userId, getSystemShop(thread.shopId)?.name ?? names.get(thread.shopId) ?? "小店")) };
+  return {
+    threads: threads.map(thread => projectSummary(thread, userId, getSystemShop(thread.shopId)?.name ?? names.get(thread.shopId) ?? "小店", thread.unread, thread.leaseUntil)),
+    nextCursor: rows.length > pageSize && last ? Buffer.from(JSON.stringify({
+      box, unread, cutoff: last.cursorCutoff, activity: last.cursorActivity, id: last.id,
+    })).toString("base64url") : null,
+  };
 }
 
 async function checkRate(db: Db, userId: string) {

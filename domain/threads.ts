@@ -21,7 +21,25 @@ export type ThreadMessage = {
   source: "human" | "openai";
 };
 export type ThreadDetail = { thread: ThreadSummary; messages: ThreadMessage[] };
-export type ThreadListResponse = { threads: ThreadSummary[] };
+export type ThreadListResponse = { threads: ThreadSummary[]; nextCursor: string | null };
+
+export function appendThreadPage(current: ThreadListResponse, next: ThreadListResponse): ThreadListResponse {
+  const threads = new Map(current.threads.map(thread => [thread.id, thread]));
+  for (const thread of next.threads) {
+    const existing = threads.get(thread.id);
+    if (!existing || existing.updatedAt < thread.updatedAt) threads.set(thread.id, thread);
+  }
+  return { threads: [...threads.values()], nextCursor: next.nextCursor };
+}
+
+export function updateThreadInList(page: ThreadListResponse, summary: ThreadSummary, unreadOnly: boolean): ThreadListResponse {
+  const index = page.threads.findIndex(item => item.id === summary.id);
+  if (index < 0 || page.threads[index].updatedAt > summary.updatedAt) return page;
+  const threads = [...page.threads];
+  if (unreadOnly && !summary.unread) threads.splice(index, 1);
+  else threads[index] = summary;
+  return { ...page, threads };
+}
 
 // Completed messages are immutable. Polls can overlap a full response to send/generate.
 export function mergeThreadDetail(previous: ThreadDetail | undefined, incoming: ThreadDetail): ThreadDetail {

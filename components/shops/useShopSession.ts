@@ -46,12 +46,12 @@ export function useShopSession() {
     return () => { active = false; generation.current++; requests.current++; };
   }, [refreshSession]);
 
-  const refreshUnread = useCallback((): Promise<void> => {
-    if (!userId) return Promise.resolve();
+  const refreshUnread = useCallback((afterRead = false): Promise<void> => {
+    if (!userId || identity.current !== userId) return Promise.resolve();
     const version = epoch.current;
-    if (unreadRequest.current?.version === version) return unreadRequest.current.promise;
+    if (!afterRead && unreadRequest.current?.version === version) return unreadRequest.current.promise;
     const promise = api<{ unread: boolean }>("/api/threads/unread", { signal: AbortSignal.timeout(10_000) }).then(result => {
-      if (epoch.current === version) setUnread(result.unread);
+      if (epoch.current === version && unreadRequest.current?.promise === promise) setUnread(result.unread);
     }).catch(() => { /* Poll failures do not interrupt the scene. */ }).finally(() => {
       if (unreadRequest.current?.promise === promise) unreadRequest.current = null;
     });

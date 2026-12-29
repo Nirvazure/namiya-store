@@ -1,11 +1,11 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { ArrowLeft } from "@phosphor-icons/react/dist/csr/ArrowLeft";
 import { EnvelopeSimple } from "@phosphor-icons/react/dist/csr/EnvelopeSimple";
 import { Pause } from "@phosphor-icons/react/dist/csr/Pause";
 import { Play } from "@phosphor-icons/react/dist/csr/Play";
-import type { ThreadDetail, ThreadListResponse, ThreadMessage, ThreadSummary } from "@/domain/threads";
+import { appendThreadPage, updateThreadInList, type ThreadDetail, type ThreadListResponse, type ThreadMessage, type ThreadSummary } from "@/domain/threads";
 import { ShopDialog } from "@/components/shops/ShopDialog";
 import { api, errorMessage } from "@/services/api/client";
 import { createThreadSync } from "@/services/letters/threadSync";
@@ -13,16 +13,24 @@ import { readLocalValue, writeLocalValue } from "@/services/storage/localStorage
 import { useMusicStore } from "@/store/useMusicStore";
 import "./mailbox.css";
 
+const emptyPage: ThreadListResponse = { threads: [], nextCursor: null };
+const firstPage = { box: "all", unreadOnly: false, cursor: null as string | null };
+
 export function ThreadMailbox({ userId, initialThreadId, onClose, onRead }: { userId: string; initialThreadId?: string; onClose: () => void; onRead: () => void }) {
-  const [threads, setThreads] = useState<ThreadSummary[]>([]);
+  const [page, setPage] = useState(emptyPage);
+  const [request, setRequest] = useState(initialThreadId ? null : firstPage);
+  const { box, unreadOnly } = request ?? firstPage;
+  const currentFilter = useRef(unreadOnly);
+  const [listError, setListError] = useState("");
+  const tabs = useRef<HTMLDivElement>(null);
+  const back = useRef<HTMLButtonElement>(null);
+  const position = useRef({ scroll: 0, index: -1 });
   const [selected, setSelected] = useState(initialThreadId);
-  const [box, setBox] = useState("all");
   const [detail, setDetail] = useState<ThreadDetail>();
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
   const activeId = useRef(selected);
-  const activeBox = useRef(box);
   const sync = useRef<ReturnType<typeof createThreadSync> | undefined>(undefined);
   const [retry, setRetry] = useState(0);
   const alive = useRef(true);
@@ -30,17 +38,59 @@ export function ThreadMailbox({ userId, initialThreadId, onClose, onRead }: { us
   useEffect(() => { onReadRef.current = onRead; }, [onRead]);
   useEffect(() => { activeId.current = selected; }, [selected]);
   useEffect(() => { alive.current = true; return () => { alive.current = false; }; }, []);
+  function loadList(next: typeof firstPage) {
+    currentFilter.current = next.unreadOnly;
+    if (!next.cursor) setPage(emptyPage);
+    setLoading(true); setListError(""); setRequest({ ...next });
+  }
   useEffect(() => {
-    if (selected) return;
+    if (!request) return;
     const controller = new AbortController();
-    void api<ThreadListResponse>(`/api/threads?box=${box}`, { signal: controller.signal }).then(result => { if (!controller.signal.aborted && activeBox.current === box) setThreads(result.threads); }).catch(error => { if (!controller.signal.aborted) setError(errorMessage(error)); }).finally(() => { if (!controller.signal.aborted) setLoading(false); });
+    const params = new URLSearchParams({ box: request.box });
+    if (request.unreadOnly) params.set("unread", "1");
+    if (request.cursor) params.set("cursor", request.cursor);
+    void api<ThreadListResponse>(`/api/threads?${params}`, { signal: controller.signal }).then(result => {
+      if (!controller.signal.aborted) setPage(current => request.cursor ? appendThreadPage(current, result) : result);
+    }).catch(error => {
+      if (!controller.signal.aborted) setListError(errorMessage(error));
+    }).finally(() => { if (!controller.signal.aborted) setLoading(false); });
     return () => controller.abort();
-  }, [box, selected, retry]);
+  }, [request]);
+
+  useLayoutEffect(() => {
+    const dialog = (back.current ?? tabs.current)?.closest<HTMLElement>(".shop-dialog");
+    if (!dialog) return;
+    if (selected) {
+      dialog.scrollTop = 0;
+      back.current?.focus({ preventScroll: true });
+    } else if (position.current.index >= 0) {
+      const rows = dialog.querySelectorAll<HTMLButtonElement>(".mail-thread");
+      const target = rows[Math.min(rows.length - 1, position.current.index)] ?? tabs.current?.querySelector<HTMLButtonElement>("[aria-pressed=true]");
+      target?.focus({ preventScroll: true });
+      dialog.scrollTop = position.current.scroll;
+    }
+  }, [selected]);
+
+  function openThread(thread: ThreadSummary, index: number) {
+    position.current = { index, scroll: tabs.current?.closest(".shop-dialog")?.scrollTop ?? 0 };
+    activeId.current = thread.id; setSelected(thread.id); setError("");
+  }
+  function returnToList() {
+    activeId.current = undefined; setSelected(undefined); setDetail(undefined); setError("");
+    if (!request) loadList(firstPage);
+  }
 
   const showDetail = useCallback((value: ThreadDetail) => {
     if (!alive.current || activeId.current !== value.thread.id) return;
-    sync.current?.accept(value, !document.hidden, setDetail, () => { if (alive.current) onReadRef.current(); });
-  }, []);
+    sync.current?.accept(value, !document.hidden, next => {
+      setDetail(next);
+      setPage(current => updateThreadInList(current, next.thread, unreadOnly));
+    }, summary => {
+      const filter = currentFilter.current;
+      if (alive.current) setPage(current => updateThreadInList(current, summary, filter));
+      onReadRef.current();
+    });
+  }, [unreadOnly]);
 
   useEffect(() => {
     if (!selected) return;
@@ -91,7 +141,7 @@ export function ThreadMailbox({ userId, initialThreadId, onClose, onRead }: { us
   return <ShopDialog title={selected ? visibleDetail?.thread.title || "一段往来" : "自己的信箱"} eyebrow="一封一封，慢慢读" onClose={onClose} wide>
     {error && <p className="mail-error" role="alert">{error}<button type="button" onClick={() => { setError(""); setRetry(value => value + 1); }}>重新连接</button></p>}
     {selected ? <>
-      <div className="mail-toolbar"><button type="button" onClick={() => { setSelected(undefined); setDetail(undefined); setError(""); setLoading(true); }}><ArrowLeft size={16} />返回信箱</button><span>{visibleDetail?.thread.shopName} · {visibleDetail?.thread.signature || "匿名来信"}</span></div>
+      <div className="mail-toolbar"><button ref={back} type="button" onClick={returnToList}><ArrowLeft size={16} />返回信箱</button><span>{visibleDetail?.thread.shopName} · {visibleDetail?.thread.signature || "匿名来信"}</span></div>
       {visibleDetail ? <>
         <div className="mail-messages">{visibleDetail.messages.map(message => <article className={`mail-message mail-message-${message.role}`} key={message.id}><header><strong>{message.role === "visitor" ? visibleDetail.thread.viewerRole === "visitor" ? "我的来信" : visibleDetail.thread.signature || "匿名来信" : message.source === "openai" ? "爷爷的 AI 回信" : "店主回信"}</strong><time dateTime={message.createdAt}>{new Date(message.createdAt).toLocaleString("zh-CN")}</time></header><p>{message.body}</p>{message.source === "openai" && <VoicePlayer key={message.id} message={message} />}</article>)}</div>
         {visibleDetail.thread.generationStatus !== "idle" && <div className="mail-wait" role="status"><p>{busy || visibleDetail.thread.generationStatus === "generating" || visibleDetail.thread.generationStatus === "pending" ? "爷爷正在灯下读信。你可以先收起信箱，去专注一会儿。" : "文字回信暂时没有完成，来信已经保存。"}</p><button type="button" disabled={busy || visibleDetail.thread.blocked || visibleDetail.thread.generationStatus === "generating" || visibleDetail.thread.generationStatus === "pending"} onClick={() => void generate(selected)}>重试回信</button></div>}
@@ -100,8 +150,26 @@ export function ThreadMailbox({ userId, initialThreadId, onClose, onRead }: { us
         <div className="mail-block"><p>通信只对双方可见。屏蔽后双方都不能继续寄信。</p><button type="button" disabled={busy} onClick={() => void toggleBlock()}>{visibleDetail.thread.blocked ? "尝试解除我的屏蔽" : "屏蔽这段通信"}</button></div>
       </> : <p className="shop-empty" role="status">正在取出信件…</p>}
     </> : <>
-      <div className="mail-tabs" aria-label="筛选信箱">{[["all", "全部往来"], ["inbox", "店主收件箱"], ["sent", "我寄出的信"]].map(([value, label]) => <button type="button" aria-pressed={box === value} onClick={() => { activeBox.current = value; setBox(value); setError(""); }} key={value}>{label}</button>)}</div>
-      {loading ? <p className="shop-empty" role="status">正在翻找信件…</p> : threads.length ? <div className="mail-list">{threads.map(thread => <button type="button" className="mail-thread" key={thread.id} onClick={() => { activeId.current = thread.id; setSelected(thread.id); setError(""); }}><EnvelopeSimple size={23} /><span><strong>{thread.title || "一封没有标题的信"}{thread.unread && <i aria-label="未读" />}</strong><small>{thread.shopName} · {thread.viewerRole === "owner" ? thread.signature || "匿名来信" : "我寄出的信"}{thread.blocked ? " · 已屏蔽" : ""}</small></span><time>{new Date(thread.updatedAt).toLocaleDateString("zh-CN")}</time></button>)}</div> : <p className="shop-empty">这里还没有信。去一家喜欢的小店，写下第一句话吧。</p>}
+      <div className="mail-tabs" ref={tabs} aria-label="筛选信箱">
+        {[["all", "全部往来"], ["inbox", "店主收件箱"], ["sent", "我寄出的信"]].map(([value, label]) =>
+          <button type="button" aria-pressed={box === value} onClick={() => loadList({ box: value, unreadOnly, cursor: null })} key={value}>{label}</button>)}
+      </div>
+      <div className="mail-filters">
+        <label><input type="checkbox" checked={unreadOnly} onChange={event => loadList({ box, unreadOnly: event.target.checked, cursor: null })} />只看未读</label>
+        <button type="button" disabled={loading} onClick={() => loadList({ box, unreadOnly, cursor: null })}>刷新信箱</button>
+      </div>
+      <div className="mail-list" aria-busy={loading}>
+        {page.threads.map((thread, index) => <button type="button" className="mail-thread" key={thread.id} onClick={() => openThread(thread, index)}>
+          <EnvelopeSimple size={23} />
+          <span><strong>{thread.title || "一封没有标题的信"}{thread.unread && <i aria-label="未读" />}</strong>
+          <small>{thread.shopName} · {thread.viewerRole === "owner" ? thread.signature || "匿名来信" : "我寄出的信"}{thread.blocked ? " · 已屏蔽" : ""}</small></span>
+          <time>{new Date(thread.updatedAt).toLocaleDateString("zh-CN")}</time>
+        </button>)}
+      </div>
+      {listError ? <p className="mail-error" role="alert">{listError}<button type="button" onClick={() => loadList(request ?? firstPage)}>重新加载</button></p>
+        : loading ? <p className="shop-empty" role="status">正在翻找信件…</p>
+        : page.nextCursor ? <button className="mail-more" type="button" onClick={() => loadList({ box, unreadOnly, cursor: page.nextCursor })}>加载更早的通信</button>
+        : !page.threads.length && <p className="shop-empty" role="status">{unreadOnly ? "没有未读来信。" : "这里还没有信。去一家喜欢的小店，写下第一句话吧。"}</p>}
     </>}
   </ShopDialog>;
 }
